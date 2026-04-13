@@ -153,7 +153,8 @@ class HomeChatAdapter(BasePlatformAdapter):
         self._signing_private_key: str = kd["signingPrivateKey"]
 
         self._token: str = ""
-        self._ws: Any = None
+        self._session: Any = None  # aiohttp.ClientSession
+        self._ws: Any = None       # aiohttp.ClientWebSocketResponse
         self._ws_task: Optional[asyncio.Task] = None
         self._closing = False
 
@@ -161,26 +162,35 @@ class HomeChatAdapter(BasePlatformAdapter):
         self._pubkey_cache: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
-    # HTTP helpers (no proxy for LAN)
+    # HTTP helpers (uses persistent aiohttp session)
     # ------------------------------------------------------------------
 
+    async def _ensure_session(self) -> None:
+        import aiohttp
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=30)
+            )
+
     async def _http_post(self, path: str, body: dict, auth: bool = False) -> dict:
-        import httpx
+        await self._ensure_session()
         headers = {"Content-Type": "application/json"}
         if auth:
             headers["Authorization"] = f"Bearer {self._token}"
-        async with httpx.AsyncClient(proxy=None, timeout=30.0) as client:
-            r = await client.post(f"{self._server_url}{path}", json=body, headers=headers)
-            r.raise_for_status()
-            return r.json()
+        async with self._session.post(
+            f"{self._server_url}{path}", json=body, headers=headers
+        ) as resp:
+            resp.raise_for_status()
+            return await resp.json()
 
     async def _http_get(self, path: str) -> dict:
-        import httpx
+        await self._ensure_session()
         headers = {"Authorization": f"Bearer {self._token}"}
-        async with httpx.AsyncClient(proxy=None, timeout=30.0) as client:
-            r = await client.get(f"{self._server_url}{path}", headers=headers)
-            r.raise_for_status()
-            return r.json()
+        async with self._session.get(
+            f"{self._server_url}{path}", headers=headers
+        ) as resp:
+            resp.raise_for_status()
+            return await resp.json()
 
     # ------------------------------------------------------------------
     # Auth
@@ -224,52 +234,79 @@ class HomeChatAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._closing = True
-        if self._ws:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-        if self._ws_task:
+
+        if self._ws_task and not self._ws_task.done():
             self._ws_task.cancel()
             try:
                 await self._ws_task
             except (asyncio.CancelledError, Exception):
                 pass
+
+        if self._ws and not self._ws.closed:
+            await self._ws.close()
+            self._ws = None
+
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
         self._mark_disconnected()
 
     async def _ws_loop(self) -> None:
-        import websockets
-
+        """Connect to WebSocket and listen, reconnecting on failure."""
         delay = _RECONNECT_BASE_DELAY
         while not self._closing:
             try:
-                async with websockets.connect(self._ws_url) as ws:
-                    self._ws = ws
-                    await ws.send(json.dumps({"type": "auth", "token": self._token}))
-                    logger.info("[homechat] WebSocket connected")
-                    delay = _RECONNECT_BASE_DELAY
-
-                    async for raw in ws:
-                        try:
-                            data = json.loads(raw)
-                            if data.get("type") == "message":
-                                await self._on_message(data)
-                        except json.JSONDecodeError:
-                            pass
+                await self._ws_connect_and_listen()
+                delay = _RECONNECT_BASE_DELAY
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                if not self._closing:
-                    logger.warning("[homechat] WebSocket error: %s", e)
+                if self._closing:
+                    return
+                logger.warning("[homechat] WebSocket error: %s — reconnecting in %.0fs", e, delay)
 
-            if not self._closing:
-                logger.info("[homechat] Reconnecting in %.0fs...", delay)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, _RECONNECT_MAX_DELAY)
+            if self._closing:
+                return
+
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _RECONNECT_MAX_DELAY)
+            # Re-login before reconnecting (token may have expired)
+            try:
+                await self._login()
+            except Exception as e:
+                logger.error("[homechat] Re-login failed: %s", e)
+
+    async def _ws_connect_and_listen(self) -> None:
+        """Single WebSocket session: connect, authenticate, process messages."""
+        import aiohttp
+
+        await self._ensure_session()
+        self._ws = await self._session.ws_connect(self._ws_url, heartbeat=30.0)
+
+        # Authenticate: send token as first message
+        await self._ws.send_json({"type": "auth", "token": self._token})
+        logger.info("[homechat] WebSocket connected")
+
+        async for raw_msg in self._ws:
+            if self._closing:
+                return
+
+            if raw_msg.type == aiohttp.WSMsgType.TEXT:
                 try:
-                    await self._login()
-                except Exception as e:
-                    logger.error("[homechat] Re-login failed: %s", e)
+                    data = json.loads(raw_msg.data)
+                    if data.get("type") == "message":
+                        await self._on_message(data)
+                except json.JSONDecodeError:
+                    pass
+            elif raw_msg.type in (
+                aiohttp.WSMsgType.ERROR,
+                aiohttp.WSMsgType.CLOSE,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.CLOSED,
+            ):
+                logger.info("[homechat] WebSocket closed (%s)", raw_msg.type)
+                break
 
     # ------------------------------------------------------------------
     # Inbound messages
@@ -325,7 +362,7 @@ class HomeChatAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         """Send an encrypted message to a HomeChat conversation."""
-        if not self._ws or not self._token:
+        if not self._ws or self._ws.closed or not self._token:
             return SendResult(success=False, error="Not connected")
 
         try:
@@ -354,7 +391,7 @@ class HomeChatAdapter(BasePlatformAdapter):
                     "ciphertext": ciphertext,
                     "timestamp": int(asyncio.get_event_loop().time()),
                 }
-                await self._ws.send(json.dumps(msg))
+                await self._ws.send_json(msg)
                 last_msg_id = msg_id
 
             return SendResult(success=True, message_id=last_msg_id)
@@ -364,9 +401,9 @@ class HomeChatAdapter(BasePlatformAdapter):
 
     async def send_typing(self, chat_id: str) -> None:
         """Send typing indicator."""
-        if self._ws:
+        if self._ws and not self._ws.closed:
             try:
-                await self._ws.send(json.dumps({"type": "typing", "to": chat_id}))
+                await self._ws.send_json({"type": "typing", "to": chat_id})
             except Exception:
                 pass
 

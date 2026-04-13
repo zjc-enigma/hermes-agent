@@ -66,6 +66,7 @@ class Platform(Enum):
     WECOM_CALLBACK = "wecom_callback"
     WEIXIN = "weixin"
     BLUEBUBBLES = "bluebubbles"
+    HOMECHAT = "homechat"
 
 
 @dataclass
@@ -302,6 +303,9 @@ class GatewayConfig:
                 connected.append(platform)
             # BlueBubbles uses extra dict for local server config
             elif platform == Platform.BLUEBUBBLES and config.extra.get("server_url") and config.extra.get("password"):
+                connected.append(platform)
+            # HomeChat uses key file for challenge-response auth
+            elif platform == Platform.HOMECHAT and config.extra.get("key_file") and config.extra.get("server_url"):
                 connected.append(platform)
         return connected
     
@@ -1072,6 +1076,25 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
             platform=Platform.BLUEBUBBLES,
             chat_id=bluebubbles_home,
             name=os.getenv("BLUEBUBBLES_HOME_CHANNEL_NAME", "Home"),
+        )
+
+    # HomeChat
+    homechat_key = os.getenv("HOMECHAT_KEY_FILE")
+    homechat_url = os.getenv("HOMECHAT_SERVER_URL")
+    if homechat_key and homechat_url:
+        if Platform.HOMECHAT not in config.platforms:
+            config.platforms[Platform.HOMECHAT] = PlatformConfig()
+        config.platforms[Platform.HOMECHAT].enabled = True
+        config.platforms[Platform.HOMECHAT].extra.update({
+            "key_file": homechat_key,
+            "server_url": homechat_url.rstrip("/"),
+        })
+    homechat_home = os.getenv("HOMECHAT_HOME_CHANNEL")
+    if homechat_home and Platform.HOMECHAT in config.platforms:
+        config.platforms[Platform.HOMECHAT].home_channel = HomeChannel(
+            platform=Platform.HOMECHAT,
+            chat_id=homechat_home,
+            name=os.getenv("HOMECHAT_HOME_CHANNEL_NAME", "Home"),
         )
 
     # Session settings

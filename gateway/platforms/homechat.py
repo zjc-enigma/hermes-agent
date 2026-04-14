@@ -407,6 +407,26 @@ class HomeChatAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
+    async def send_status(self, chat_id: str, level: str, text: str) -> None:
+        """Send a transient status event (shown as banner, not stored in history)."""
+        if self._ws and not self._ws.closed:
+            try:
+                await self._ws.send_json({
+                    "type": "status",
+                    "to": chat_id,
+                    "level": level,
+                    "text": text,
+                })
+            except Exception:
+                pass
+
+    async def _notify_user_error(self, chat_id: str, error: Exception, metadata=None) -> None:
+        """Send errors as status banners instead of chat messages."""
+        error_type = type(error).__name__
+        error_detail = str(error)[:300] if str(error) else "no details available"
+        text = f"{error_type}: {error_detail}"
+        await self.send_status(chat_id, "error", text)
+
     async def send_image(
         self,
         chat_id: str,

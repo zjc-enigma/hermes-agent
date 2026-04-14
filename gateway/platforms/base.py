@@ -1537,6 +1537,23 @@ class BasePlatformAdapter(ABC):
             min_ms, max_ms = 800, 2500
         return random.uniform(min_ms / 1000.0, max_ms / 1000.0)
 
+    async def _notify_user_error(self, chat_id: str, error: Exception, metadata=None) -> None:
+        """Send an error notification to the user. Override in subclasses for custom delivery."""
+        try:
+            error_type = type(error).__name__
+            error_detail = str(error)[:300] if str(error) else "no details available"
+            await self.send(
+                chat_id=chat_id,
+                content=(
+                    f"Sorry, I encountered an error ({error_type}).\n"
+                    f"{error_detail}\n"
+                    "Try again or use /reset to start a fresh session."
+                ),
+                metadata=metadata,
+            )
+        except Exception:
+            pass
+
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         """Background task that actually processes the message."""
         # Track delivery outcomes for the processing-complete hook
@@ -1775,22 +1792,8 @@ class BasePlatformAdapter(ABC):
         except Exception as e:
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
-            # Send the error to the user so they aren't left with radio silence
-            try:
-                error_type = type(e).__name__
-                error_detail = str(e)[:300] if str(e) else "no details available"
-                _thread_metadata = {"thread_id": event.source.thread_id} if event.source.thread_id else None
-                await self.send(
-                    chat_id=event.source.chat_id,
-                    content=(
-                        f"Sorry, I encountered an error ({error_type}).\n"
-                        f"{error_detail}\n"
-                        "Try again or use /reset to start a fresh session."
-                    ),
-                    metadata=_thread_metadata,
-                )
-            except Exception:
-                pass  # Last resort — don't let error reporting crash the handler
+            _thread_metadata = {"thread_id": event.source.thread_id} if event.source.thread_id else None
+            await self._notify_user_error(event.source.chat_id, e, metadata=_thread_metadata)
         finally:
             # Stop typing indicator
             typing_task.cancel()

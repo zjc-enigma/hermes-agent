@@ -18,6 +18,8 @@ import base64
 import json
 import logging
 import os
+import tempfile
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from gateway.config import Platform, PlatformConfig
@@ -116,6 +118,47 @@ def _sealed_box_encrypt(plaintext: str, recipient_public_key_hex: str) -> str:
     encrypted = box.encrypt(msg, nonce)
     combined = ephemeral_pk + encrypted.ciphertext
     return _b64encode_urlsafe_nopad(combined)
+
+
+def _sealed_box_decrypt_bytes(ciphertext: bytes, public_key_hex: str, private_key_hex: str) -> bytes:
+    """Decrypt binary sealed box (for media blobs)."""
+    import nacl.public
+    import nacl.hash
+    import nacl.encoding
+
+    ephemeral_pk = ciphertext[:32]
+    box_ct = ciphertext[32:]
+    recipient_pk = bytes.fromhex(public_key_hex)
+    recipient_sk = bytes.fromhex(private_key_hex)
+    nonce = nacl.hash.blake2b(
+        ephemeral_pk + recipient_pk,
+        digest_size=24,
+        encoder=nacl.encoding.RawEncoder,
+    )
+    box = nacl.public.Box(
+        nacl.public.PrivateKey(recipient_sk),
+        nacl.public.PublicKey(ephemeral_pk),
+    )
+    return box.decrypt(box_ct, nonce)
+
+
+def _sealed_box_encrypt_bytes(data: bytes, recipient_public_key_hex: str) -> bytes:
+    """Encrypt binary data using sealed box (for media blobs)."""
+    import nacl.public
+    import nacl.hash
+    import nacl.encoding
+
+    recipient_pk = bytes.fromhex(recipient_public_key_hex)
+    ephemeral = nacl.public.PrivateKey.generate()
+    ephemeral_pk = ephemeral.public_key.encode()
+    nonce = nacl.hash.blake2b(
+        ephemeral_pk + recipient_pk,
+        digest_size=24,
+        encoder=nacl.encoding.RawEncoder,
+    )
+    box = nacl.public.Box(ephemeral, nacl.public.PublicKey(recipient_pk))
+    encrypted = box.encrypt(data, nonce)
+    return ephemeral_pk + encrypted.ciphertext
 
 
 def _sign_message(message_hex: str, signing_private_key_hex: str) -> str:
@@ -312,6 +355,48 @@ class HomeChatAdapter(BasePlatformAdapter):
     # Inbound messages
     # ------------------------------------------------------------------
 
+    async def _download_and_decrypt_media(self, blob_id: str, mime: str, filename: str) -> Optional[str]:
+        """Download an encrypted media blob, decrypt it, save to temp file. Returns path."""
+        try:
+            await self._ensure_session()
+            headers = {"Authorization": f"Bearer {self._token}"}
+            async with self._session.get(
+                f"{self._server_url}/media/{blob_id}", headers=headers
+            ) as resp:
+                resp.raise_for_status()
+                encrypted = await resp.read()
+
+            decrypted = _sealed_box_decrypt_bytes(encrypted, self._public_key, self._private_key)
+
+            ext = Path(filename).suffix if filename else ""
+            if not ext and mime:
+                # Guess extension from MIME
+                ext_map = {
+                    "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+                    "image/webp": ".webp", "video/mp4": ".mp4", "audio/ogg": ".ogg",
+                    "application/pdf": ".pdf", "text/plain": ".txt",
+                }
+                ext = ext_map.get(mime, "")
+
+            fd, path = tempfile.mkstemp(suffix=ext, prefix="homechat_")
+            with os.fdopen(fd, "wb") as f:
+                f.write(decrypted)
+
+            logger.info("[homechat] Downloaded media %s -> %s (%d bytes)", blob_id[:8], path, len(decrypted))
+            return path
+        except Exception as e:
+            logger.error("[homechat] Failed to download media %s: %s", blob_id, e)
+            return None
+
+    def _mime_to_message_type(self, mime: str) -> MessageType:
+        if mime.startswith("image/"):
+            return MessageType.PHOTO
+        elif mime.startswith("video/"):
+            return MessageType.VIDEO
+        elif mime.startswith("audio/"):
+            return MessageType.AUDIO
+        return MessageType.DOCUMENT
+
     async def _on_message(self, data: dict) -> None:
         sender_id = data.get("from", "")
         conv_id = data.get("to", "")
@@ -326,11 +411,28 @@ class HomeChatAdapter(BasePlatformAdapter):
             plaintext = _sealed_box_decrypt(ciphertext, self._public_key, self._private_key)
             payload = json.loads(plaintext)
             text = payload.get("text", "")
+            media = payload.get("media")
         except Exception as e:
             logger.warning("[homechat] Decrypt failed from %s: %s", sender_id, e)
             return
 
-        if not text:
+        # Handle media attachments
+        media_urls = []
+        media_types = []
+        msg_type = MessageType.TEXT
+
+        if media and media.get("blob_id"):
+            mime = media.get("mime", "application/octet-stream")
+            filename = media.get("filename", "")
+            path = await self._download_and_decrypt_media(media["blob_id"], mime, filename)
+            if path:
+                media_urls.append(path)
+                media_types.append(mime)
+                msg_type = self._mime_to_message_type(mime)
+                if not text:
+                    text = f"[File: {filename}]" if filename else "[File attachment]"
+
+        if not text and not media_urls:
             return
 
         logger.info("[homechat] Message from %s in %s: %s", sender_id, conv_id[:8], text[:80])
@@ -343,9 +445,11 @@ class HomeChatAdapter(BasePlatformAdapter):
 
         event = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=msg_type,
             source=source,
             message_id=data.get("id"),
+            media_urls=media_urls,
+            media_types=media_types,
         )
         await self.handle_message(event)
 
@@ -426,15 +530,110 @@ class HomeChatAdapter(BasePlatformAdapter):
         text = f"{error_type}: {error_detail}"
         await self.send_status(chat_id, "error", text)
 
+    async def _upload_encrypted_media(
+        self, chat_id: str, file_path: str, mime: str, filename: str, caption: Optional[str] = None,
+    ) -> SendResult:
+        """Read a local file, encrypt with sealed box, upload, send as media message."""
+        if not self._ws or self._ws.closed or not self._token:
+            return SendResult(success=False, error="Not connected")
+
+        try:
+            data = Path(file_path).read_bytes()
+            file_size = len(data)
+
+            # Get recipient pubkey
+            members = await self._http_get(f"/conversations/{chat_id}/members")
+            other = next((m for m in members if m["user_id"] != self._user_id), None)
+            if not other:
+                return SendResult(success=False, error="No recipient found")
+            recipient_pubkey = await self._get_pubkey(other["user_id"])
+
+            # Encrypt file bytes with sealed box
+            encrypted = _sealed_box_encrypt_bytes(data, recipient_pubkey)
+
+            # Upload encrypted blob
+            await self._ensure_session()
+            import aiohttp
+            form = aiohttp.FormData()
+            form.add_field("file", encrypted, filename="blob", content_type="application/octet-stream")
+            async with self._session.post(
+                f"{self._server_url}/media/upload",
+                data=form,
+                headers={"Authorization": f"Bearer {self._token}"},
+            ) as resp:
+                resp.raise_for_status()
+                upload_result = await resp.json()
+            blob_id = upload_result["blob_id"]
+
+            # Send media message via WS
+            payload_obj = {
+                "text": caption or "",
+                "media": {"filename": filename, "mime": mime, "size": file_size, "blob_id": blob_id},
+            }
+            payload = json.dumps(payload_obj)
+            ciphertext = _sealed_box_encrypt(payload, recipient_pubkey)
+
+            import secrets
+            msg_id = secrets.token_hex(16)
+            msg = {
+                "type": "message",
+                "id": msg_id,
+                "to": chat_id,
+                "content_type": "media",
+                "ciphertext": ciphertext,
+                "media_ref": blob_id,
+                "timestamp": int(asyncio.get_event_loop().time()),
+            }
+            await self._ws.send_json(msg)
+
+            logger.info("[homechat] Sent media %s (%s, %d bytes) to %s", filename, mime, file_size, chat_id[:8])
+            return SendResult(success=True, message_id=msg_id)
+        except Exception as e:
+            logger.error("[homechat] Send media failed: %s", e)
+            return SendResult(success=False, error=str(e))
+
     async def send_image(
         self,
         chat_id: str,
         image_url: str,
         caption: Optional[str] = None,
+        **kwargs,
     ) -> SendResult:
-        # For now, just send caption as text
         text = caption or "[Image]"
         return await self.send(chat_id, text)
+
+    async def send_image_file(
+        self,
+        chat_id: str,
+        image_path: str,
+        caption: Optional[str] = None,
+        **kwargs,
+    ) -> SendResult:
+        filename = Path(image_path).name
+        # Guess MIME from extension
+        ext = Path(image_path).suffix.lower()
+        mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                    ".gif": "image/gif", ".webp": "image/webp"}
+        mime = mime_map.get(ext, "image/jpeg")
+        return await self._upload_encrypted_media(chat_id, image_path, mime, filename, caption)
+
+    async def send_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str] = None,
+        file_name: Optional[str] = None,
+        **kwargs,
+    ) -> SendResult:
+        filename = file_name or Path(file_path).name
+        ext = Path(file_path).suffix.lower()
+        mime_map = {
+            ".pdf": "application/pdf", ".txt": "text/plain", ".json": "application/json",
+            ".csv": "text/csv", ".zip": "application/zip", ".mp4": "video/mp4",
+            ".mp3": "audio/mpeg", ".ogg": "audio/ogg",
+        }
+        mime = mime_map.get(ext, "application/octet-stream")
+        return await self._upload_encrypted_media(chat_id, file_path, mime, filename, caption)
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id[:8], "type": "dm", "chat_id": chat_id}

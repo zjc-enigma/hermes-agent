@@ -336,9 +336,8 @@ class HomeChatAdapter(BasePlatformAdapter):
         logger.info("[homechat] Message from %s in %s: %s", sender_id, conv_id[:8], text[:80])
 
         source = self.build_source(
-            platform="homechat",
             chat_id=conv_id,
-            sender_id=sender_id,
+            user_id=sender_id,
             chat_type="dm",
         )
 
@@ -399,7 +398,7 @@ class HomeChatAdapter(BasePlatformAdapter):
             logger.error("[homechat] Send failed: %s", e)
             return SendResult(success=False, error=str(e))
 
-    async def send_typing(self, chat_id: str) -> None:
+    async def send_typing(self, chat_id: str, **kwargs) -> None:
         """Send typing indicator."""
         if self._ws and not self._ws.closed:
             try:

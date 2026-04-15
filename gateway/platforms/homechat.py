@@ -450,6 +450,7 @@ class HomeChatAdapter(BasePlatformAdapter):
             message_id=data.get("id"),
             media_urls=media_urls,
             media_types=media_types,
+            auto_skill="homechat",
         )
         await self.handle_message(event)
 
@@ -490,7 +491,7 @@ class HomeChatAdapter(BasePlatformAdapter):
                     "type": "message",
                     "id": msg_id,
                     "to": chat_id,
-                    "content_type": "text",
+                    "content_type": "markdown",
                     "ciphertext": ciphertext,
                     "timestamp": int(asyncio.get_event_loop().time()),
                 }
@@ -634,6 +635,60 @@ class HomeChatAdapter(BasePlatformAdapter):
         }
         mime = mime_map.get(ext, "application/octet-stream")
         return await self._upload_encrypted_media(chat_id, file_path, mime, filename, caption)
+
+    @staticmethod
+    def extract_local_files(content: str) -> tuple:
+        """Detect local file paths in response text — extends base to include documents."""
+        import re
+
+        _ALL_EXTS = (
+            '.png', '.jpg', '.jpeg', '.gif', '.webp',
+            '.mp4', '.mov', '.avi', '.mkv', '.webm',
+            '.pdf', '.txt', '.json', '.csv', '.zip', '.tar', '.gz',
+            '.py', '.js', '.html', '.css', '.md', '.org',
+            '.ogg', '.opus', '.mp3', '.wav', '.m4a',
+            '.doc', '.docx', '.xls', '.xlsx', '.pptx',
+        )
+        ext_part = '|'.join(e.lstrip('.') for e in _ALL_EXTS)
+
+        path_re = re.compile(
+            r'(?<![/:\w.])(?:~/|/)(?:[\w.\-]+/)*[\w.\-]+\.(?:' + ext_part + r')\b',
+            re.IGNORECASE,
+        )
+
+        # Skip paths inside code blocks
+        code_spans: list = []
+        for m in re.finditer(r'```[^\n]*\n.*?```', content, re.DOTALL):
+            code_spans.append((m.start(), m.end()))
+        for m in re.finditer(r'`[^`\n]+`', content):
+            code_spans.append((m.start(), m.end()))
+
+        def _in_code(pos: int) -> bool:
+            return any(s <= pos < e for s, e in code_spans)
+
+        found: list = []
+        for match in path_re.finditer(content):
+            if _in_code(match.start()):
+                continue
+            raw = match.group(0)
+            expanded = os.path.expanduser(raw)
+            if os.path.isfile(expanded):
+                found.append((raw, expanded))
+
+        seen: set = set()
+        unique: list = []
+        for raw, expanded in found:
+            if expanded not in seen:
+                seen.add(expanded)
+                unique.append((raw, expanded))
+
+        paths = [expanded for _, expanded in unique]
+        cleaned = content
+        for raw, _ in unique:
+            cleaned = cleaned.replace(raw, '')
+        cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+
+        return paths, cleaned
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id[:8], "type": "dm", "chat_id": chat_id}
